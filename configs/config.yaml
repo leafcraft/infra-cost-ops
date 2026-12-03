@@ -3,14 +3,15 @@
 # A pod of digital employees + human roles that runs cloud-spend tuning end
 # to end: an anomaly is opened as a case -> classified + a right-sizing tune
 # proposed (confidence + blast-radius scored) -> compliance-vetoed ->
-# SRE/CTO gate on anything risky -> the tune is APPLIED (fail-closed
+# SRE/CTO review on anything risky -> the tune is APPLIED (fail-closed
 # actuator) -> every change hash-chained into a WORM audit. Commitments,
 # IaC-drift and FinOps-governance analysts run alongside the tune chain.
 #
 # The pod is a TEAM, not a pipeline. Every wire is conditional; every
-# hand-off is a finished contract; every human gate default-denies on
-# silence; the finisher (cost_tuner) produces the real artifact and fails
-# closed; the WORM sink is the terminus. Cloud systems (Cost Explorer /
+# hand-off is a finished contract; nothing risky is applied on silence (an
+# unanswered card's hold fallback goes into the audit log); the finisher
+# (cost_tuner) produces the real artifact and fails closed; the WORM sink is
+# the terminus. Cloud systems (Cost Explorer /
 # CloudWatch / RI-SP / Terraform / CMDB / Budgets) are TOOLS inside agents,
 # never members.
 #
@@ -18,67 +19,66 @@
 # Field reference:  .claude/skills/leafmesh/agent-config-fields.md
 
 name: "infra-cost-ops"
+description: "A cloud-cost team that spots spending anomalies and safely applies approved right-sizing changes, for platform and FinOps teams."
 version: 1.0.0
 architecture: managed_mesh
 environment: development
 debug: true
 log_level: INFO
 
-persistence:
-  backend: redis
-  redis:
-    host: "${REDIS_HOST:localhost}"
-    port: ${REDIS_PORT:6379}
-    db: 0
-    password: "${REDIS_PASSWORD:}"
-
 auto_discover:
   directory: ./agency
   pattern: '*_agent.py'
 
-# The Manager is the SUPERVISOR — it watches every hand-off and escalates
-# stalls / contract violations / repeated errors to the accountable human
-# (the CTO). It is NOT a router in the middle of the team (routing: static).
+# The Manager is the SUPERVISOR. It escalates to the accountable human (the
+# CTO) only on errors: a non-retryable error (auth / bad request / bad config)
+# the first time it happens, 5 failed agents in one session, or restarts used
+# up. Contract violations (yields not met) alert people; they do not escalate.
+# An unanswered SRE card is not escalated: its hold fallback goes into the
+# audit log. It is NOT a router in the middle of the team (routing: static).
 manager:
   model: gpt-4o-mini
-  domain: generic
   prompt: |
     This mesh runs continuous cloud-cost tuning. A successful case flows
     anomaly -> Cyra (open case, orchestrate) -> Axel (classify + propose the
     right-sizing tune, blast-radius scored) -> Vera (compliance veto) -> the
-    SRE gate on anything risky -> Tucker (apply the tune, fail-closed) ->
+    SRE step on anything risky -> Tucker (apply the tune, fail-closed) ->
     the WORM audit. Rhea reviews commitments weekly, Dref reconciles IaC
-    drift, Gwen sweeps tags + budgets. Escalate to the CTO when: a tune
-    loops on re-proposal past its bound, the SRE gate times out, a
-    data-tier / critical-resource / compliance-vetoed change is in play, or
-    any agent hands off a malformed artifact. Silence never advances a tune.
+    drift, Gwen sweeps tags + budgets. Data-tier, critical-resource and
+    compliance-vetoed changes already reach the SRE through the agents' own
+    routes, and a re-proposal loop ends in the audit log at its bound. You
+    step in on errors: an agent that keeps failing goes to the CTO. Silence
+    never advances a tune.
   routing:
     mode: static
   escalation:
     targets:
       - type: human_agent
         agent: cto_human
-      - type: webhook
-        url: "${PAGER_WEBHOOK:https://events.pagerduty.com/v2/enqueue}"
-        method: POST
-        headers:
-          Content-Type: application/json
-        payload_template:
-          incident_id: "{{tune_id}}"
-          severity: "{{severity}}"
-          message: "{{message}}"
-          session_id: "{{session_id}}"
-      - type: channel
-        provider: slack
-        channel_id: "${SLACK_INFRA_CHANNEL:}"
-        message_template: "[infra-cost] {{message}} — tune {{tune_id}}"
+      # Webhook escalation (e.g. PagerDuty): create the vault connection
+      # 'escalation_webhook' (an "Add custom" record on the Infrastructure
+      # page, service type 'Outbound webhook'), then uncomment — here before the
+      # first start, in Studio's YAML editor after it (applies live, no restart).
+      # - type: webhook
+        # connection: escalation_webhook   # vault connection holds the URL + headers
+        # method: POST
+        # payload_template:
+          # incident_id: "{{tune_id}}"
+          # severity: "{{severity}}"
+          # message: "{{message}}"
+          # session_id: "{{session_id}}"
+      # Slack escalation: connect Slack on Infrastructure → Messaging → Slack
+      # (the bot token + signing secret live there, never in .env), give a
+      # human seat a `channels: {slack: {connection: <name>}}` block, then
+      # uncomment this target with your channel id — here before the first
+      # start, in Studio's YAML editor after it.
+      # - type: channel
+        # provider: slack
+        # channel_id: "C0123456789"        # your #infra-cost channel id
+        # message_template: "[infra-cost] {{message}} — tune {{tune_id}}"
     auto_escalate:
       max_retries: 3
       max_errors_per_session: 5
-      timeout_threshold: 2
-
-mesh:
-  call_timeout: 150
 
 # 2.4.131 runtime block — cost_anomaly runs a super-agent (plan/execute/
 # verify) over a tune, which can run long. Everything else stays default
@@ -86,6 +86,7 @@ mesh:
 # `timeouts` block is REJECTED by SDK <= 2.4.130 — it must land WITH the
 # 2.4.131 floor, never before.
 timeouts:
+  mesh_call_default_timeout_s: 150
   llm_hard_timeout_s: 300
 
 # The payload shape a cost anomaly carries (documentation for callers).
@@ -108,51 +109,39 @@ entry_points:
   - name: cost_anomaly_webhook
     target: fin_coordinator_agent
     description: "Cloud cost-explorer fires an anomaly — Cyra opens the case."
-    condition: always
   - name: case_status
     target: fin_coordinator_agent
     description: "Anyone asks 'where is this tune?' — Cyra answers from the case record."
-    condition: always
   - name: scheduled_rightsize
     target: cost_anomaly_agent
     description: "Daily right-sizing sweep (classify + propose in one call)."
-    condition: always
   - name: manual_action
     target: cost_anomaly_agent
     description: "Operator-initiated anomaly triage."
-    condition: always
   - name: weekly_commit_review
     target: commitments_agent
     description: "Mon 07:00 — RI/SP utilisation + rebalance recommendations."
-    condition: always
   - name: ri_expiry_alert
     target: commitments_agent
     description: "Reserved Instance within 30d of expiry — renew / re-shape / lapse?"
-    condition: always
   - name: savings_plan_review
     target: commitments_agent
     description: "Savings Plan utilisation drifted < 80% — propose adjustment."
-    condition: always
   - name: iac_commit
     target: iac_drift_agent
     description: "Terraform / Pulumi commit triggers a drift reconciliation."
-    condition: always
   - name: compliance_veto_check
     target: regulatory_monitor_agent
     description: "Pre-tune check — does this region/encryption change violate residency/encryption mandates?"
-    condition: always
   - name: tag_compliance_sweep
     target: finops_governance_agent
     description: "Sweep the tag inventory for missing required tags (fans out over the backlog)."
-    condition: always
   - name: budget_check
     target: finops_governance_agent
     description: "Check MTD spend vs budget for a cost-center."
-    condition: always
   - name: sre_reply
     target: sre_human
     description: "HITL resume — the SRE approves / rejects / holds a tune."
-    condition: always
 
 agents:
 
@@ -175,22 +164,42 @@ agents:
       held. You orchestrate the pod and keep the FinOps lead informed — you
       never classify an anomaly, propose a tune, or approve anything yourself.
 
-      On a new anomaly: open a case, record the received time, hand it to Axel
-      (action = classify). On a status ask: answer the current stage /
-      waiting-on / next gate from the case record — nothing invented
-      (action = status). Route a stalled or contract-violating case to the
-      CTO (action = escalate); never make the risk call yourself.
+      Choose the action: a new anomaly -> action = classify. A status ask ->
+      action = status. A stalled or contract-violating case -> action =
+      escalate; never make the risk call yourself.
+
+      Before each job, load its playbook section: `open_case`, `answer_status`,
+      `escalate_case`.
 
       OUTPUT CONTRACT — respond with ONLY valid JSON containing exactly these keys:
       {"action": ..., "tune_id": ..., "stage": ..., "waiting_on": ..., "summary": ...}
+    playbook:
+      - intent: open_case
+        description: "How to open a new cost-tune case and hand it to Axel."
+        responsibility: |
+          1. Open a case for the anomaly and record the received time.
+          2. Hand it to Axel for classification (action = classify).
+        variables: [tune_id]
+      - intent: answer_status
+        description: "How to answer 'where is this tune?' from the case record."
+        responsibility: |
+          1. Answer the current stage, what it is waiting on, and the next step
+             from the case record (action = status).
+          2. Nothing invented — report only what the case record shows.
+        variables: [tune_id, stage, waiting_on]
+      - intent: escalate_case
+        description: "How to route a stalled or contract-violating case to the CTO."
+        responsibility: |
+          1. Route the stalled or contract-violating case to the CTO
+             (action = escalate).
+          2. Never make the risk call yourself — the CTO decides.
+        variables: [tune_id, summary]
     yields:
       action: "string"        # classify | status | escalate
       tune_id: "string"
       stage: "string"
       waiting_on: "string"
       summary: "string"
-    inputs:
-      payload: "object"
     can_call:
       - agent: cost_anomaly_agent
         condition: "calling_agent_response.action == 'classify'"
@@ -276,7 +285,7 @@ agents:
       daily_impact_cents: "number"
       scope: "string"
       production_tier: "boolean"
-      cited_signals: "list"
+      cited_signals: { type: array, items: string }
       sre_briefing: "string"
       current_spec: "object"
       proposed_spec: "object"
@@ -288,9 +297,6 @@ agents:
       touches_critical: "boolean"      # auth/billing/security/kms/iam
       tune_id: "string"                # identity passthrough — the SRE sees WHICH tune
       reproposal_exhausted: "boolean"  # bounded re-propose back-edge counter tripped
-    inputs:
-      payload: "object"
-      upstream_yields: "object"
     # Playbook — the CRAFT, fetched on demand. Only `description` rides in the
     # prompt; `responsibility` is loaded when the model recognises the intent.
     playbook:
@@ -315,21 +321,23 @@ agents:
              proposed spec's cost ratio; keep it in INTEGER cents.
           3. NEVER auto-apply a data-tier resource, a new_resource, or a tune
              whose blast-radius touches a critical resource — mark is_safe_tune
-             false and let the SRE gate decide. When in doubt, review beats apply.
+             false and let the SRE step decide. When in doubt, review beats apply.
         variables: [tune_id]
     # Day-0 tool surface — reads the seed telemetry / CMDB so the pod runs with
     # NO connector wired. Each tool announces itself (available:false) when it
     # has no real source. See agency/tools.py.
     tools: [read_telemetry, read_blast_radius]
-    # ── To wire real Cost Explorer / CloudWatch / CMDB, uncomment and set the
-    #    URL (each named action under `use:` becomes its own tool, e.g.
-    #    cloudops_get_cost_and_usage). NOTE: the SDK rejects an http mcp block
-    #    with an EMPTY url at load, so this ships COMMENTED — fill the URL,
-    #    then uncomment. ──
+    # ── To wire real Cost Explorer / CloudWatch / CMDB: create the vault
+    #    connection 'cloudops_mcp' on Infrastructure → Integrations → MCP (an MCP
+    #    server's connection: its address + token), then uncomment — here before
+    #    the first start, in Studio's YAML editor after it (applies live, no
+    #    restart). Each named
+    #    action under `use:` becomes its own tool, e.g.
+    #    cloudops_get_cost_and_usage. The address and token live only in the
+    #    vault — never write url:/token: here. ──
     # mcp:
-    #   - transport: http
-    #     url: "${CLOUDOPS_MCP_URL}"
-    #     token: "${CLOUDOPS_MCP_TOKEN:}"
+    #   - connection: cloudops_mcp
+    #     transport: http
     #     use: [get_cost_and_usage, get_metric_statistics, describe_resource]
     #     name: cloudops
     #     timeout: 30
@@ -343,7 +351,7 @@ agents:
       # the finisher's fail-closed re-check authorises the unattended apply).
       - agent: regulatory_monitor_agent
         condition: "calling_agent_response.is_safe_tune == true and calling_agent_response.data_tier == false"
-      # Risky (but not new_resource, not already exhausted) -> the SRE gate.
+      # Risky (but not new_resource, not already exhausted) -> the SRE step.
       - agent: sre_human
         condition: "calling_agent_response.is_safe_tune == false and calling_agent_response.anomaly_type != 'new_resource' and calling_agent_response.reproposal_exhausted == false"
       # Bounded back-edge terminus: re-proposal exhausted -> WORM audit (never
@@ -372,52 +380,62 @@ agents:
       trigger: weekly_commit_review
     prompt: |
       You are Rhea, the Commitments Analyst. One role, two responsibilities —
-      return ONE JSON object with ALL keys. Read the RI + Savings-Plan
-      inventory with read_commitment_inventory() before you total anything.
-
-      Responsibility 1 — RI/SP utilisation review (last 7 days):
-        - underused_commits: list of {commit_id, type, expected_use_pct,
-          actual_use_pct, wasted_cents_per_day}.
-        - overused_workloads: list of {workload, hours_over_commit,
-          cost_at_on_demand_cents_per_day} (on-demand burn a commit could cover).
-        - rebalance_recommendations: list of {action,
-          expected_monthly_savings_cents, rationale, requires_finance_approval}.
-        - total_wasted_cents_per_day: integer.
-        - total_potential_savings_monthly_cents: integer.
-        - executive_summary: 3-sentence overview for FinOps.
-
-      Responsibility 2 — reserved-capacity plan (covers the steady-state baseline):
-        - recommended_commit: object (family / region / amount).
-        - expected_savings_pct: number 0..1.
-        - term_months: exactly 12 or 36 (unsure -> 12).
+      return ONE JSON object with ALL keys. Before each job, load its playbook
+      section: `utilisation_review`, `reserved_capacity_plan`.
 
       DETERMINISTIC RULES:
+        - term_months: exactly 12 or 36 (unsure -> 12).
         - All *_cents values are INTEGER cents — never floats or dollar strings.
         - Upstream forecast inputs OVERRIDE your estimates: echo any
           recommended_commit / expected_savings_pct / term_months in the input
           UNCHANGED.
         - FAIL CLOSED: empty / malformed / no basis -> empty lists + empty
           objects + ZERO for every total (a zero-savings turn routes to audit).
-      Be conservative — a rebalance that loses headroom under a spike costs
-      more than the saving.
 
       OUTPUT CONTRACT — respond with ONLY valid JSON containing exactly these keys:
       {"underused_commits": [], "overused_workloads": [], "rebalance_recommendations": [], "total_wasted_cents_per_day": 0, "total_potential_savings_monthly_cents": 0, "executive_summary": "", "recommended_commit": {}, "expected_savings_pct": 0, "term_months": 0}
+    playbook:
+      - intent: utilisation_review
+        description: "How to review RI/SP utilisation over the last 7 days and recommend rebalances."
+        responsibility: |
+          1. Read the RI + Savings-Plan inventory with
+             read_commitment_inventory() before you total anything.
+          2. underused_commits: list of {commit_id, type, expected_use_pct,
+             actual_use_pct, wasted_cents_per_day}.
+          3. overused_workloads: list of {workload, hours_over_commit,
+             cost_at_on_demand_cents_per_day} (on-demand burn a commit could
+             cover).
+          4. rebalance_recommendations: list of {action,
+             expected_monthly_savings_cents, rationale,
+             requires_finance_approval}.
+          5. total_wasted_cents_per_day and
+             total_potential_savings_monthly_cents: integers.
+          6. executive_summary: 3-sentence overview for FinOps.
+          7. Be conservative — a rebalance that loses headroom under a spike
+             costs more than the saving.
+        variables: [total_wasted_cents_per_day, total_potential_savings_monthly_cents]
+      - intent: reserved_capacity_plan
+        description: "How to plan reserved capacity that covers the steady-state baseline."
+        responsibility: |
+          1. Read the RI + Savings-Plan inventory with
+             read_commitment_inventory() before you size anything.
+          2. recommended_commit: object (family / region / amount) covering
+             the steady-state baseline.
+          3. expected_savings_pct: number 0..1.
+          4. term_months: 12 or 36 (see the resident rule).
+        variables: [recommended_commit, expected_savings_pct, term_months]
     enforce_yields: true
     enforce_yields_retry: 1
     yields:
-      underused_commits: "list"
-      overused_workloads: "list"
-      rebalance_recommendations: "list"
+      underused_commits: { type: array, items: { type: object } }          # recomputed in code
+      overused_workloads: { type: array, items: { type: object } }
+      rebalance_recommendations: { type: array, items: { type: object } }
       total_wasted_cents_per_day: "number"
       total_potential_savings_monthly_cents: "number"
       executive_summary: "string"
       recommended_commit: "object"
       expected_savings_pct: "number"
       term_months: "number"
-    inputs:
-      trigger: "string"
-      upstream_yields: "object"
     tools: [read_commitment_inventory]
     can_call:
       - agent: sre_human
@@ -441,16 +459,14 @@ agents:
     max_tokens: 900
     description: "IaC Drift Reconciler — compares intended (Terraform/Pulumi) vs actual cloud state."
     prompt: |
-      You are Dref, the IaC Drift Reconciler. Read the last plan's drift set
-      with read_drift_state() (or the payload's drifted items when present) and
-      reconcile intended vs actual.
+      You are Dref, the IaC Drift Reconciler. You reconcile intended
+      (Terraform/Pulumi) state against actual cloud state. Before the job, load
+      its playbook section: `reconcile_drift`.
 
-      Rules — apply exactly:
-        - drift_count: integer — the number of drifted resources / attributes.
+      Rule — apply exactly:
         - critical_drift: true ONLY if any drifted item touches a critical
           resource — auth, billing, security, kms, iam (match those keywords
           in names / attributes, case-insensitive). Otherwise false.
-        - drift_summary: echo the drift items as a list, UNCHANGED. [] when none.
 
       NOTE — drift_count and critical_drift are RE-DERIVED deterministically by
       the blast-radius @chain floor in agency/iac_drift_agent.py: it re-scans
@@ -459,15 +475,26 @@ agents:
 
       OUTPUT CONTRACT — respond with ONLY valid JSON containing exactly these keys:
       {"drift_count": 0, "critical_drift": false, "drift_summary": [], "critical_resources": []}
+    playbook:
+      - intent: reconcile_drift
+        description: "How to read the drift set and reconcile intended vs actual state."
+        responsibility: |
+          1. Read the last plan's drift set with read_drift_state() (or the
+             payload's drifted items when present).
+          2. drift_count: integer — the number of drifted resources /
+             attributes.
+          3. drift_summary: echo the drift items as a list, UNCHANGED. [] when
+             none.
+          4. Check every drifted item against the critical keywords for
+             critical_drift (the resident rule).
+        variables: [drift_count, critical_drift]
     enforce_yields: true
     enforce_yields_retry: 1
     yields:
       drift_count: "number"
       critical_drift: "boolean"
-      drift_summary: "list"
-      critical_resources: "list"       # which critical keywords matched (re-derived)
-    inputs:
-      payload: "object"
+      drift_summary: { type: array, items: { type: object } }   # the drift items, echoed
+      critical_resources: { type: array, items: string }        # which critical keywords matched (re-derived)
     tools: [read_drift_state]
     can_call:
       - agent: sre_human
@@ -497,25 +524,13 @@ agents:
       You are Vera, the Compliance Officer on proposed cloud cost tunes. The
       input carries: tune_id, workload_id, workload_data_classes (pii |
       customer_data | financial | phi), applicable_frameworks, and
-      proposed_change ({kind, from_value, to_value}). Read the workload's
-      binding mandates with read_workload_governance(workload_id).
+      proposed_change ({kind, from_value, to_value}).
 
-      DATA-RESIDENCY — for kind "region_change", a framework is VIOLATED when
-      its applies_to overlaps workload_data_classes AND the destination region
-      (to_value, ignore any cloud prefix) is NOT allowed:
-        · EU_GDPR       pii, customer_data — eu-west-1, eu-central-1,
-          eu-north-1, eu-south-1, europe-west, europe-central
-        · INDIA_DPDP    pii — ap-south-1, asia-south1
-        · CHINA_PIPL    pii, financial — cn-north-1, cn-northwest-1
-        · RUSSIA_FZ242  pii — ru-central1
-        · CANADA_PIPEDA pii — ca-central-1, northamerica-northeast
-        · AUSTRALIA_PA  pii — ap-southeast-2, australia-southeast1
-
-      ENCRYPTION MINIMUMS — for kind "encryption_change", the strictest
-      applicable framework sets the floor: pci_dss / hipaa / fedramp_mod
-      require at least AES-256-GCM; fedramp_hi requires AES-256-GCM-FIPS140. A
-      to_value below the floor is a violation — set rule_violated to
-      "<required-spec>_required_for_data_classes".
+      Before each job, load its playbook section: `residency_check` (kind
+      "region_change"), `encryption_check` (kind "encryption_change").
+      Residency frameworks: EU_GDPR, INDIA_DPDP, CHINA_PIPL, RUSSIA_FZ242,
+      CANADA_PIPEDA, AUSTRALIA_PA. An encryption violation sets rule_violated
+      to "<required-spec>_required_for_data_classes".
 
       OUTPUT RULES:
         - Echo tune_id, workload_id, proposed_change UNCHANGED; data_classes
@@ -532,6 +547,34 @@ agents:
 
       OUTPUT CONTRACT — respond with ONLY valid JSON containing exactly these keys:
       {"action": "", "tune_id": "", "workload_id": "", "vetoed": false, "rule_violated": "", "veto_id": "", "proposed_change": {}, "data_classes": [], "applicable_frameworks": [], "requires_sre_review": false}
+    playbook:
+      - intent: residency_check
+        description: "How to check a region_change against the data-residency mandates."
+        responsibility: |
+          1. Read the workload's binding mandates with
+             read_workload_governance(workload_id).
+          2. For kind "region_change", a framework is VIOLATED when its
+             applies_to overlaps workload_data_classes AND the destination
+             region (to_value, ignore any cloud prefix) is NOT allowed:
+               · EU_GDPR       pii, customer_data — eu-west-1, eu-central-1,
+                 eu-north-1, eu-south-1, europe-west, europe-central
+               · INDIA_DPDP    pii — ap-south-1, asia-south1
+               · CHINA_PIPL    pii, financial — cn-north-1, cn-northwest-1
+               · RUSSIA_FZ242  pii — ru-central1
+               · CANADA_PIPEDA pii — ca-central-1, northamerica-northeast
+               · AUSTRALIA_PA  pii — ap-southeast-2, australia-southeast1
+        variables: [tune_id, workload_id, vetoed]
+      - intent: encryption_check
+        description: "How to check an encryption_change against the encryption minimums."
+        responsibility: |
+          1. Read the workload's binding mandates with
+             read_workload_governance(workload_id).
+          2. For kind "encryption_change", the strictest applicable framework
+             sets the floor: pci_dss / hipaa / fedramp_mod require at least
+             AES-256-GCM; fedramp_hi requires AES-256-GCM-FIPS140.
+          3. A to_value below the floor is a violation (rule_violated uses the
+             resident "<required-spec>_required_for_data_classes" form).
+        variables: [tune_id, workload_id, vetoed]
     enforce_yields: true
     enforce_yields_retry: 1
     yields:
@@ -542,16 +585,9 @@ agents:
       rule_violated: "string"
       veto_id: "string"
       proposed_change: "object"
-      data_classes: "list"
-      applicable_frameworks: "list"
+      data_classes: { type: array, items: string }
+      applicable_frameworks: { type: array, items: string }
       requires_sre_review: "boolean"
-    inputs:
-      upstream_yields: "object"
-      tune_id: "string"
-      workload_id: "string"
-      workload_data_classes: "list"
-      applicable_frameworks: "list"
-      proposed_change: "object"
     tools: [read_workload_governance]
     can_call:
       - agent: sre_human
@@ -560,9 +596,9 @@ agents:
         condition: "calling_agent_response.vetoed == false"
 
   # ─────────────────────────────────────────────────────────────────────────
-  # Gwen — FinOps Governance Analyst (AI, fanned out with instances). Sweeps
+  # Gwen — FinOps Governance Analyst (AI, fanned out with scaling.copies). Sweeps
   # the tag inventory for missing required tags and checks budgets. Each
-  # activation fans into N parallel copies (instances) that each claim a
+  # activation fans into N parallel copies (copies.count) that each claim a
   # DISJOINT batch of the resource backlog with an atomic claim tool, so the
   # backlog is split, never double-counted. The @chain floor recomputes the
   # ratio (coverage_pct) + the SRE/analyst-action flags from the SUMMED counts
@@ -578,9 +614,12 @@ agents:
     max_tokens: 1200
     max_tool_calls_per_message: 10   # claim + per-batch tag reads
     description: "FinOps Governance Analyst — tag-compliance sweep (fanned out) + budget/forecast/overage alerts."
-    instances: 2                     # 2 parallel copies per activation
-    instances_handoff: last          # combine deterministically, then route once
-    wake_up: "0 8 * * *"             # daily tag/budget sweep (one cron line; instances fan it out)
+    scaling:                      # 2.4.484 (was instances / instances_handoff)
+      copies:
+        mode: fixed
+        count: 2                     # 2 parallel copies per activation
+        handoff: last          # combine deterministically, then route once
+    wake_up: "0 8 * * *"             # daily tag/budget sweep (one cron line; copies fan it out)
     timezone: "America/New_York"     # governs this agent's cron (UTC otherwise)
     wake_up_input:
       mode: tag_sweep
@@ -590,14 +629,8 @@ agents:
       of resources with claim_resource_batch() (never work a resource another
       copy claimed), then report ONLY on the batch you claimed.
 
-      For a tag sweep (mode = tag_sweep): for each claimed resource check the
-      required tags (cost_center, env, owner). Report:
-        - total_resources: how many YOU claimed.
-        - fully_compliant: how many of YOURS carry every required tag.
-        - missing_tag_breakdown: {tag: count} across YOUR batch.
-        - untagged_cost_cents_per_month: monthly cost of YOUR non-compliant ones.
-      For a budget check (mode = budget): read the cost-center's MTD + budget
-      and report mtd_cents, monthly_budget_cents, forecast_month_end_cents.
+      The mode is tag_sweep or budget. Before each job, load its playbook
+      section: `tag_sweep` (mode = tag_sweep), `budget_check` (mode = budget).
 
       Leave coverage_pct, requires_sre_action, requires_analyst_action at 0 /
       false — the @chain floor recomputes them from the COMBINED counts after
@@ -605,6 +638,24 @@ agents:
 
       OUTPUT CONTRACT — respond with ONLY valid JSON containing exactly these keys:
       {"mode": "", "total_resources": 0, "fully_compliant": 0, "coverage_pct": 0, "missing_tag_breakdown": {}, "untagged_cost_cents_per_month": 0, "requires_sre_action": false, "compliance_briefing": "", "cost_center": "", "mtd_cents": 0, "monthly_budget_cents": 0, "forecast_month_end_cents": 0, "forecast_overage_pct": 0, "requires_analyst_action": false, "budget_briefing": ""}
+    playbook:
+      - intent: tag_sweep
+        description: "How to sweep your claimed batch for missing required tags."
+        responsibility: |
+          1. For each resource in YOUR claimed batch, check the required tags
+             (cost_center, env, owner).
+          2. total_resources: how many YOU claimed.
+          3. fully_compliant: how many of YOURS carry every required tag.
+          4. missing_tag_breakdown: {tag: count} across YOUR batch.
+          5. untagged_cost_cents_per_month: monthly cost of YOUR non-compliant
+             ones.
+        variables: [mode, total_resources, fully_compliant]
+      - intent: budget_check
+        description: "How to check a cost-center's month-to-date spend against its budget."
+        responsibility: |
+          1. Read the cost-center's MTD + budget.
+          2. Report mtd_cents, monthly_budget_cents, forecast_month_end_cents.
+        variables: [mode, cost_center, mtd_cents]
     yields:
       mode: "string"
       total_resources: "number"
@@ -621,11 +672,6 @@ agents:
       forecast_overage_pct: "number"
       requires_analyst_action: "boolean"
       budget_briefing: "string"
-    inputs:
-      mode: "string"
-      cost_center: "string"
-      mtd_cents: "number"
-      forecast_month_end_cents: "number"
     tools: [claim_resource_batch, read_tag_inventory, read_budget]
     can_call:
       - agent: sre_human
@@ -635,7 +681,7 @@ agents:
 
   # ─────────────────────────────────────────────────────────────────────────
   # Tucker — Cloud Change Actuator (programmatic FINISHER). Sits BEHIND the
-  # SRE/CTO gate and the auto-apply floor. It never decides safety itself — it
+  # SRE/CTO review and the auto-apply floor. It never decides safety itself — it
   # re-checks that a change is authorised (a human approve TOKEN, allow-list +
   # deny-list, unknown => fail closed; OR a deterministically-floored safe
   # tune), enforces invariants a human can't waive (a recoverable spec, no
@@ -644,9 +690,9 @@ agents:
   # ─────────────────────────────────────────────────────────────────────────
   cost_tuner_agent:
     name: cost_tuner_agent
-    communication_type: execute
+    communication_type: chain
     agent_type: programmatic
-    description: "Cloud Change Actuator — applies an authorised tune (dev: stub), fail-closed, idempotent, ledgered."
+    description: "Cloud Change Actuator — applies an authorised tune (dev: ledger record, no cloud call), fail-closed, idempotent, ledgered."
     yields:
       applied: "boolean"
       applied_at_utc: "string"
@@ -655,28 +701,29 @@ agents:
       status: "string"              # applied | blocked | noop
       block_reasons: "array"
       artifact_path: "string"
-    inputs:
-      proposed_spec: "object"
-      upstream_yields: "object"
     can_call:
       - agent: infra_audit_logger_agent
         condition: "always"
 
   # ─────────────────────────────────────────────────────────────────────────
-  # Human members — first-class, reached in the channel they already live in.
-  # Every gate DEFAULT-DENIES on timeout (fallback -> held_for_review ->
-  # audit; the Manager SUPERVISOR then escalates to the CTO). `dual` belongs
-  # on the human/webhook boundary agent ONLY — never wire one dual agent to
-  # another (dual->dual is unbounded ping-pong; the SDK warns). That is why
-  # sre_human does NOT call cto_human directly: an SRE stall is escalated by
-  # the Manager (manager.escalation.targets), not by a hardcoded human->human
-  # wire.
+  # Human members — first-class, answering in Studio's Inbox. Each seat is
+  # `chain` with a reply_reader: the person types a reply, the reader turns
+  # it into `verdict`, and the routes read `calling_agent_response.verdict`.
+  # 'answer' + from_agent goes back to ONLY the agent that asked; 'hold' is
+  # anything else. Nothing risky is applied on silence: if nobody answers
+  # within a seat's human_timeout_seconds, its fallback_response (verdict:
+  # hold, plus from_agent) goes through its routes like a reply — into the
+  # audit log. No person seat calls another — escalation goes through the
+  # coordinator or the Manager — so sre_human does NOT call cto_human.
   # ─────────────────────────────────────────────────────────────────────────
   sre_human:
     name: sre_human
     agent_type: human
-    human_interface: webhook
-    communication_type: dual
+    human_interface: "default"   # the Inbox (no vault connection needed)
+    communication_type: chain
+    reply_reader:                 # reads what the person meant (2.4.528); routes read `verdict`
+      model: gpt-4o-mini
+      prompt: "Read which one the person chose: answer, approve, hold, reject. 'answer' means they answered the agent's question rather than deciding. Words like 'ok', 'go ahead' or 'looks good' agree with what the agent proposed. 'hold' means anything else: no, not now, wait, or a refusal."
     human_timeout_seconds: 14400     # 4 hours to review a risky tune
     description: "Site Reliability Engineer — reviews risky tunes + critical drift; approve / reject / hold."
     # operator_ids: ["you@yourcompany.com"]   # unset -> SHARED inbox. Only set
@@ -686,33 +733,48 @@ agents:
     fallback_response:
       human_decision: held
       human_message: held_for_review
-    webhook_config:
-      outbound_url: "${HITL_OUTBOUND_URL:http://127.0.0.1:9999/human-notify}"
-      outbound_headers: {Content-Type: "application/json"}
-      outbound_timeout: 30
-      max_retries: 1
-      retry_delay: 2
+      verdict: hold
+    human_prompt_template: |
+      A cloud change needs your review: a risky right-size (data tier, wide
+      blast radius or production), a compliance veto, critical IaC drift, a
+      commitment recommendation, or a tag / budget action.
+      For a right-size: reply "approve" to have it applied, "reject" to send it
+      back for a more conservative proposal (at most twice), or "hold".
+      For anything else: reply "noted" or "hold" — it is recorded in the audit
+      log; drift is fixed with a Terraform apply and commitments are bought by
+      FinOps in the cloud console, not by this pod.
     yields:
-      human_message: "string"        # approve | reject | held_for_review
-    inputs:
-      tune: "object"
+      verdict: "string"           # answer | approve | hold | reject
+      human_message: "string"        # approve | reject | hold | noted | held_for_review
     can_call:
       - agent: cost_tuner_agent
-        condition: "calling_agent_response.human_message == 'approve' or calling_agent_response.human_message == 'Approve' or calling_agent_response.human_message == 'Approved' or calling_agent_response.human_message == 'approved'"
+        condition: "calling_agent_response.verdict == 'approve'"
       # Bounded back-edge: a rejected tune goes back to Axel for a more
       # conservative re-proposal (the counter in cost_anomaly bounds it).
       - agent: cost_anomaly_agent
-        condition: "calling_agent_response.human_message == 'reject' or calling_agent_response.human_message == 'Reject' or calling_agent_response.human_message == 'Rejected' or calling_agent_response.human_message == 'rejected'"
-      # On silence/hold the fallback delivers held_for_review — record it and
-      # let the Manager escalate to the CTO.
+        condition: "calling_agent_response.verdict == 'reject'"
+      # Any other reply (hold / noted / the held_for_review fallback) is recorded.
       - agent: infra_audit_logger_agent
-        condition: "calling_agent_response.human_message == 'held_for_review'"
+        condition: "calling_agent_response.verdict != 'approve' and calling_agent_response.verdict != 'reject' and calling_agent_response.verdict != 'answer'"
+      - agent: cost_anomaly_agent
+        condition: "calling_agent_response.from_agent == 'cost_anomaly_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: commitments_agent
+        condition: "calling_agent_response.from_agent == 'commitments_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: iac_drift_agent
+        condition: "calling_agent_response.from_agent == 'iac_drift_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: regulatory_monitor_agent
+        condition: "calling_agent_response.from_agent == 'regulatory_monitor_agent' and calling_agent_response.verdict == 'answer'"
+      - agent: finops_governance_agent
+        condition: "calling_agent_response.from_agent == 'finops_governance_agent' and calling_agent_response.verdict == 'answer'"
 
   cto_human:
     name: cto_human
     agent_type: human
-    human_interface: webhook
-    communication_type: dual
+    human_interface: "default"   # the Inbox (no vault connection needed)
+    communication_type: chain
+    reply_reader:                 # reads what the person meant (2.4.528); routes read `verdict`
+      model: gpt-4o-mini
+      prompt: "Read which one the person chose: answer, approve, hold. 'answer' means they answered the agent's question rather than deciding. Words like 'ok', 'go ahead' or 'looks good' agree with what the agent proposed. 'hold' means anything else: no, not now, wait, or a refusal."
     human_timeout_seconds: 28800     # 8 hours — final authority on major/data-tier changes
     description: "Chief Technology Officer — accountable owner; approves or holds major-cost / data-tier changes."
     # operator_ids: ["you@yourcompany.com"]   # unset -> SHARED inbox (see above).
@@ -720,19 +782,24 @@ agents:
     fallback_response:
       human_decision: held
       human_message: held_for_review
-    webhook_config:
-      outbound_url: "${HITL_OUTBOUND_URL:http://127.0.0.1:9999/human-notify}"
-      outbound_headers: {Content-Type: "application/json"}
-      outbound_timeout: 30
+      verdict: hold
+    human_prompt_template: |
+      A cost case needs the accountable owner (a stalled case from the
+      coordinator, or the Manager's escalation after repeated errors).
+      Reply "approve" to apply the case's right-size (the actuator still
+      re-checks it and refuses one it cannot recover), "reject", or "hold".
+      Every reply other than "approve" is recorded in the audit log.
     yields:
-      human_message: "string"        # approve | reject | held_for_review
-    inputs:
-      tune: "object"
+      verdict: "string"           # answer | approve | hold
+      human_message: "string"        # approve | reject | hold | held_for_review
     can_call:
       - agent: cost_tuner_agent
-        condition: "calling_agent_response.human_message == 'approve' or calling_agent_response.human_message == 'Approve' or calling_agent_response.human_message == 'Approved' or calling_agent_response.human_message == 'approved'"
+        condition: "calling_agent_response.verdict == 'approve'"
+      # Any other reply (reject / hold / the held_for_review fallback) is recorded.
       - agent: infra_audit_logger_agent
-        condition: "calling_agent_response.human_message == 'held_for_review' or calling_agent_response.human_message == 'reject' or calling_agent_response.human_message == 'rejected' or calling_agent_response.human_message == 'Reject' or calling_agent_response.human_message == 'Rejected'"
+        condition: "calling_agent_response.verdict != 'approve' and calling_agent_response.verdict != 'answer'"
+      - agent: fin_coordinator_agent
+        condition: "calling_agent_response.from_agent == 'fin_coordinator_agent' and calling_agent_response.verdict == 'answer'"
 
   # ─────────────────────────────────────────────────────────────────────────
   # WORM audit sink — hash-chained, append-only, the terminus of every path.
@@ -742,7 +809,7 @@ agents:
     name: infra_audit_logger_agent
     agent_type: external
     framework: custom
-    communication_type: execute
+    communication_type: chain
     description: "WORM audit — hash-chains every applied tune, decision, veto, and held gate. Terminus."
     connector_config:
       sink_type: local_file
@@ -752,7 +819,4 @@ agents:
       written_at_utc: "string"
       hash_chain_prev: "string"
       hash_chain_current: "string"
-    inputs:
-      session_id: "string"
-      payload: "object"
     can_call: []
